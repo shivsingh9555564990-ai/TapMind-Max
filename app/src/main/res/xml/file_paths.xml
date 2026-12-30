@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path
+        name="tapmind_notes_pdfs"
+        path="notes_pdfs/" />
+    <files-path
+        name="tapmind_notes_pdf"
+        path="tapmind_notes/" />
+    <files-path
+        name="tapmind_doc_vault"
+        path="tapmind_doc_vault/" />
+    <external-files-path
+        name="tapmind_external_doc_vault"
+        path="Documents/TapMindVault/" />
+    <cache-path
+        name="tapmind_cache"
+        path="." />
+</paths>

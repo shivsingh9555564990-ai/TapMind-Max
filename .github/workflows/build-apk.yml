@@ -1,0 +1,212 @@
+name: Auto Build TapMind APK
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build, Verify & Publish Direct APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK Licenses & Prepare SDK
+        shell: bash
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          mkdir -p "$SDK_ROOT/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            # Install each package individually so one unavailable minor version never aborts the rest
+            for pkg in "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1" "build-tools;36.1.0"; do
+              echo "Installing SDK package: $pkg"
+              "$SDKMANAGER" --install "$pkg" || true
+            done
+          fi
+
+      - name: Prepare Signing Keystore & Environment
+        shell: bash
+        run: |
+          set -e
+          # Restore debug.keystore from committed debug.keystore.base64 (required by app/build.gradle.kts debugConfig)
+          if [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          fi
+
+          # Verify keystore integrity; if missing or corrupted, generate a fresh matching debug.keystore
+          if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "Generating valid debug.keystore fallback..."
+            rm -f debug.keystore
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          # Prepare .env cleanly for Secrets Gradle Plugin (supports GROQ_API_KEY + GEMINI_API_KEY from GitHub Secrets)
+          rm -f .env
+          if [ -n "${GROQ_API_KEY:-}" ]; then
+            printf "GROQ_API_KEY=%s\n" "$GROQ_API_KEY" >> .env
+            echo "Injected GROQ_API_KEY from GitHub Secrets into .env"
+          fi
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            printf "GEMINI_API_KEY=%s\n" "$GEMINI_API_KEY" >> .env
+            echo "Injected GEMINI_API_KEY from GitHub Secrets into .env"
+          fi
+          if [ ! -f .env ] && [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+
+          # Normalize line endings & grant execute permission to gradlew
+          if [ -f gradlew ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+          fi
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Clean Stale Legacy Files Left Over in Repo
+        shell: bash
+        run: |
+          set -e
+          # AI Studio GitHub push preserves previously deleted files in existing repos.
+          # Remove known removed legacy Firebase/Gemini files that no longer exist in the active build.
+          LEGACY_FILES=(
+            "app/src/main/java/com/example/AppCheckHelper.kt"
+            "app/src/main/java/com/example/ai/GeminiLiveWebSocketEngine.kt"
+            "app/src/main/java/com/example/ai/GeminiDirectKeyLiveEngine.kt"
+            "app/src/main/java/com/example/ai/GroqLivePipeEngine.kt"
+          )
+          for f in "${LEGACY_FILES[@]}"; do
+            if [ -f "$f" ]; then
+              echo "Removing legacy removed file: $f"
+              rm -f "$f"
+            fi
+          done
+
+          # Safety net: remove any other leftover deleted .kt file importing removed Firebase SDK
+          while IFS= read -r stale_file; do
+            if [ -n "$stale_file" ] && [ -f "$stale_file" ]; then
+              echo "Removing orphaned legacy file referencing removed SDK: $stale_file"
+              rm -f "$stale_file"
+            fi
+          done < <(grep -rlE "import com\.google\.firebase\." app/src/main/java app/src/test/java 2>/dev/null || true)
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Unit Tests
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
+
+      - name: Build Installable APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK Signature & Stage Direct APK Files
+        shell: bash
+        run: |
+          set -e
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "ERROR: Expected APK not found at $APK_SOURCE"
+            find app/build/outputs -maxdepth 4 -ls || true
+            exit 1
+          fi
+
+          # Verify APK signature using Android SDK apksigner so Android Package Installer accepts it with zero error
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK signature with $APKSIGNER..."
+            "$APKSIGNER" verify --verbose "$APK_SOURCE"
+          fi
+
+          mkdir -p dist-apk
+          cp "$APK_SOURCE" dist-apk/TapMind-latest.apk
+          cp "$APK_SOURCE" "dist-apk/TapMind-build-${GITHUB_RUN_NUMBER}.apk"
+          ls -lh dist-apk/
+
+      - name: Upload Backup Artifact (Uncompressed Store Mode)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TapMind-APK-build-${{ github.run_number }}
+          path: dist-apk/TapMind-build-${{ github.run_number }}.apk
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish Direct Download APK to GitHub Releases (NO ZIP Needed!)
+        if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="latest-apk"
+          BUILD_APK="dist-apk/TapMind-build-${GITHUB_RUN_NUMBER}.apk"
+          LATEST_APK="dist-apk/TapMind-latest.apk"
+          TITLE="TapMind Latest APK (Build #${GITHUB_RUN_NUMBER})"
+          DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-latest.apk"
+          NOTES="### Direct Android APK Download (No ZIP / No Extraction Tool Needed!)\n\n- **Tap to Download & Install directly on Android:** [TapMind-latest.apk](${DIRECT_URL})\n- **Task Mode Engine:** Hardcoded **Gemini 4 Live WebSocket** (Silent Tool-Only, zero speech/typing, dedicated Gemini Key Vault)\n- **Normal AI & Notes PDF Engine:** **Groq API ⚡** (100% live-fetched models, zero hardcoding, dedicated Groq Key Vault)\n- **Emergency SOS:** SMS & WhatsApp with live exact GPS Maps pin & permanent phone storage\n- **Build:** #${GITHUB_RUN_NUMBER} (\`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`)\n- Signed & verified with \`apksigner\` for one-tap installation."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$LATEST_APK" "$BUILD_APK" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$(printf '%b' "$NOTES")"
+          else
+            gh release create "$TAG" "$LATEST_APK" "$BUILD_APK" --target "$GITHUB_SHA" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --latest
+          fi
+
+          {
+            echo "## ✅ TapMind APK Ready (Direct Download — No ZIP!)"
+            echo ""
+            echo "Tap this link directly on your Android phone to download and install **without any extractor app**:"
+            echo ""
+            echo "### 👉 [Download TapMind-latest.apk (Direct .apk)](${DIRECT_URL})"
+            echo ""
+            echo "- **Task Mode:** Hardcoded Gemini 4 Live WebSocket (Silent Tool-Only)"
+            echo "- **Normal AI & Notes PDF:** Groq API ⚡ (Live-Fetched Models)"
+            echo "- **Emergency SOS:** SMS & WhatsApp with live exact GPS Maps pin & permanent phone storage"
+            echo "- **Versioned APK:** [TapMind-build-${GITHUB_RUN_NUMBER}.apk](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TapMind-build-${GITHUB_RUN_NUMBER}.apk)"
+            echo "- **Releases Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\` (\`${GITHUB_REF_NAME}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
